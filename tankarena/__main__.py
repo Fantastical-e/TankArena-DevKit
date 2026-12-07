@@ -51,7 +51,7 @@ def preview(args):
 def local_play(args):
     from .local_play import serve
 
-    serve(args.port, seed=args.seed, db_path=args.db, show_browser=args.open)
+    serve(args.port, seed=args.seed, db_path=args.db, show_browser=args.open, trusted_local=args.trusted_local)
 
 
 def main(argv=None):
@@ -69,6 +69,8 @@ def main(argv=None):
     ui.add_argument("--db", type=Path, default=Path("out/tankarena.sqlite3"))
     ui.add_argument("--seed", type=int)
     ui.add_argument("--open", action="store_true", help="open the menu in a browser")
+    ui.add_argument("--trusted-local", action="store_true",
+                    help="enable root-level bot_*.py files you trust on this computer")
     ui.set_defaults(run=local_play)
 
     match = commands.add_parser("match", help="run a match on fresh random mazes")

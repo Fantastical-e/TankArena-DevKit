@@ -1,6 +1,8 @@
 """Local browser menu, manually started rounds and results."""
 
 from collections import deque
+from contextlib import ExitStack
+from hashlib import sha256
 from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
 from json import dumps, loads
 from pathlib import Path
@@ -13,13 +15,16 @@ from webbrowser import open as open_browser
 
 from . import __version__
 from .engine import Game
-from .local_history import LocalHistory, add_kills, is_practice
+from .local_history import LocalHistory, add_kills
+from .local_roster import discover, make_roster, strategy_path
 from .map_preview import TANK_SCRIPT
 from .match import plan_round, play_round
 from .protocol import Action, IDLE
 from .rules import COLORS, PROTOCOL, RULESET, BulletRules, Rules
+from .runner import trusted_bot
 
 UI = Path(__file__).with_name("web")
+PROJECT_ROOT = UI.parent.parent
 KEYS = frozenset({"KeyW", "KeyA", "KeyS", "KeyD", "KeyJ",
                   "ArrowUp", "ArrowDown", "ArrowLeft", "ArrowRight"})
 ITEMS = {"laser": "反弹激光", "shield": "无敌护盾", "mine": "地雷", "guided": "手控弹"}
@@ -101,28 +106,31 @@ class RoundStopped(Exception):
 
 
 class LocalRound:
-    def __init__(self, series_id, player_seat, plan, *, rules):
+    def __init__(self, series_id, player_seat, plan, *, rules, roster, scripts):
         self.series_id = series_id
         self.player_seat = player_seat
-        self.keyboard = Keyboard()
+        self.keyboard = Keyboard() if player_seat is not None else None
         self.token = token_urlsafe(18)
         self.stopped = Event()
         self.plan = plan
         self.rules = rules
+        self.roster = roster
+        self.scripts = scripts
 
     def run(self, send, save):
         plan = self.plan
         deadline = monotonic()
         traces = []
         events = []
-        kills = [0] * len(NAMES)
+        kills = [0] * len(self.roster)
         final_frame = None
 
         def observe(game):
             nonlocal deadline, final_frame
             if self.stopped.is_set():
                 raise RoundStopped
-            if game.reason is None and game.tanks[self.player_seat].state != "alive":
+            if (game.reason is None and self.player_seat is not None
+                    and game.tanks[self.player_seat].state != "alive"):
                 game.finish("practice_eliminated", [])
             if game.tick == 0:
                 send("round", token=self.token, number=plan.number, arena=game.arena.public(),
@@ -146,36 +154,64 @@ class LocalRound:
                 deadline = current
             self.stopped.wait(max(0, deadline - current))
 
-        self.keyboard.begin(plan.number)
-        bots = [self.keyboard if seat == self.player_seat else Stationary() for seat in range(len(NAMES))]
-        record = play_round(plan, self.rules, bots, observe=observe)
+        if self.keyboard is not None:
+            self.keyboard.begin(plan.number)
+        with ExitStack() as stack:
+            bots = []
+            for seat in range(len(self.roster)):
+                if seat == self.player_seat:
+                    bots.append(self.keyboard)
+                elif seat in self.scripts:
+                    bot = trusted_bot(self.scripts[seat])
+                    stack.callback(bot.close)
+                    bots.append(bot)
+                else:
+                    bots.append(Stationary())
+            record = play_round(plan, self.rules, bots, observe=observe)
         summary = save(self, record, events, kills)
         send("round_end", frame=final_frame, summary=summary, events=traces)
 
 
 class LocalServer(ThreadingHTTPServer):
-    def __init__(self, address, *, seed, db_path):
+    def __init__(self, address, *, seed, db_path, trusted_local=False, strategy_root=PROJECT_ROOT):
         self.seed = seed
         self.history = LocalHistory(db_path)
         self.active = None
         self.match_lock = Lock()
+        self.trusted_local = trusted_local
+        self.strategy_root = strategy_root
         super().__init__(address, LocalHandler)
 
+    def available_strategies(self):
+        return discover(self.strategy_root) if self.trusted_local else []
+
+    def menu(self):
+        try:
+            paths = self.available_strategies()
+        except ValueError as error:
+            paths, notice = [], str(error)
+        else:
+            notice = ""
+        return {"names": NAMES, "colors": COLORS, "ai_count": len(paths),
+                "green_reserved": bool(paths), "notice": notice}
+
     def create_series(self, mode, player_seat=None):
-        if mode == "ai":
-            raise ValueError("等待参赛策略。")
-        if mode != "human" or type(player_seat) is not int or not 0 <= player_seat < len(NAMES):
-            raise ValueError("请选择要接管的坦克。")
+        roster = make_roster(self.available_strategies(), NAMES, mode, player_seat)
         seed = randbits(53) if self.seed is None else self.seed
         series_id = token_urlsafe(18)
-        roster = [{"name": name, "kind": "ai", "source": "stationary", "controller": "stationary"}
-                  for name in NAMES]
-        replaced = roster[player_seat]
-        roster[player_seat] = {"name": replaced["name"], "kind": "human",
-                               "source": "keyboard", "replaces": replaced}
         rules = Rules(powerups_enabled=True)
         self.history.create(series_id, mode, seed, __version__, RULESET, rules.public(), roster)
         return series_id
+
+    def can_start(self, series):
+        return (
+            current_version(series)
+            and all(
+                entrant["kind"] == "human" or entrant.get("controller") == "stationary"
+                or self.trusted_local and entrant.get("controller") == "strategy"
+                for entrant in series["roster"]
+            )
+        )
 
     def start_round(self, series_id):
         with self.match_lock:
@@ -184,16 +220,25 @@ class LocalServer(ThreadingHTTPServer):
                 raise ValueError("这场比赛已经结算或不存在。")
             if not current_version(series):
                 raise ValueError("此记录使用其他版本的裁判，请先结算再开始新赛。")
-            if not is_practice(series["roster"]):
-                raise ValueError("这场旧对战可查看和结算。请从主菜单开始玩家练习。")
+            if not self.can_start(series):
+                raise ValueError("当前服务无法运行这份阵容。可重新开赛，或使用可信本地模式启动服务。")
             if self.active is not None and not self.active.stopped.is_set():
                 raise ValueError("已有一局正在进行。")
             played = self.history.arenas(series_id)
-            plan = plan_round(int(series["seed"]), len(NAMES), len(played) + 1, played)
-            player_seat = next((seat for seat, entry in enumerate(series["roster"])
+            roster = series["roster"]
+            scripts = {}
+            for seat, entrant in enumerate(roster):
+                if entrant.get("controller") != "strategy":
+                    continue
+                script = strategy_path(self.strategy_root, entrant["source"])
+                if sha256(script.read_bytes()).hexdigest() != entrant["sha256"]:
+                    raise ValueError(f"{script.name} 已更新，请从主菜单创建新赛。")
+                scripts[seat] = script
+            plan = plan_round(int(series["seed"]), len(roster), len(played) + 1, played)
+            player_seat = next((seat for seat, entry in enumerate(roster)
                                 if entry["kind"] == "human"), None)
             rules = Rules(powerups_enabled=series["rules"]["powerups_enabled"])
-            self.active = LocalRound(series_id, player_seat, plan, rules=rules)
+            self.active = LocalRound(series_id, player_seat, plan, rules=rules, roster=roster, scripts=scripts)
             return self.active
 
     def release_round(self, live):
@@ -251,7 +296,7 @@ class LocalHandler(BaseHTTPRequestHandler):
     def show_page(self, route, series_id):
         page = (UI / PAGES[route]).read_text(encoding="utf-8")
         if route == "/":
-            data = {"names": NAMES, "colors": COLORS}
+            data = self.server.menu()
         elif route == "/database":
             data = {"series": self.server.history.list_series()}
         else:
@@ -268,12 +313,13 @@ class LocalHandler(BaseHTTPRequestHandler):
             if route == "/battle":
                 settings = series["rules"]
                 ammo_capacity = settings["bullet"]["magazine_size"]
-                plan = plan_round(int(series["seed"]), len(NAMES), 1, set())
+                seats = len(series["roster"])
+                plan = plan_round(int(series["seed"]), seats, 1, set())
                 preview_rules = Rules(bullet=BulletRules(magazine_size=ammo_capacity))
-                game = Game(plan.arena, preview_rules, range(len(NAMES)), plan.item_seed)
+                game = Game(plan.arena, preview_rules, range(seats), plan.item_seed)
                 data.update(arena=plan.arena.public(), frame=spectator_frame(game), tank=settings["tank"],
                             ammo_capacity=ammo_capacity, colors=COLORS, items=ITEMS,
-                            can_start=current_version(series) and is_practice(series["roster"]))
+                            can_start=self.server.can_start(series))
         page = page.replace("__INITIAL_STATE__", dumps(data, ensure_ascii=False).replace("<", "\\u003c"))
         self.send_data(page.encode("utf-8"), "text/html")
 
@@ -346,7 +392,7 @@ class LocalHandler(BaseHTTPRequestHandler):
                 return
         else:
             live = self.server.active
-            if live is None or message.get("token") != live.token or live.stopped.is_set():
+            if live is None or live.keyboard is None or message.get("token") != live.token or live.stopped.is_set():
                 self.send_error(404)
                 return
             number = message.get("round")
@@ -360,10 +406,10 @@ class LocalHandler(BaseHTTPRequestHandler):
         self.end_headers()
 
 
-def serve(port, *, seed=None, db_path=Path("out/tankarena.sqlite3"), show_browser=False):
+def serve(port, *, seed=None, db_path=Path("out/tankarena.sqlite3"), show_browser=False, trusted_local=False):
     if not 0 <= port <= 65535:
         raise ValueError("port must be between 0 and 65535")
-    with LocalServer(("127.0.0.1", port), seed=seed, db_path=db_path) as server:
+    with LocalServer(("127.0.0.1", port), seed=seed, db_path=db_path, trusted_local=trusted_local) as server:
         url = f"http://127.0.0.1:{server.server_port}/"
         print(f"TankArena: {url}", flush=True)
         if show_browser:
