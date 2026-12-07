@@ -1,0 +1,31 @@
+<!DOCTYPE html>
+<html lang="zh-CN">
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width,initial-scale=1">
+<link rel="icon" href="data:,">
+<link rel="stylesheet" href="/style.css">
+<title>主菜单 · TankArena</title>
+</head>
+<body class="menu-view">
+<main class="title-screen">
+<div class="title-top"><a class="title-link" href="/database">数据库 <span aria-hidden="true">↗</span></a></div>
+<div class="title-content">
+<h1 class="game-title" aria-label="TankArena"><span aria-hidden="true">TANK</span><span aria-hidden="true">ARENA</span></h1>
+<div class="title-actions">
+<button class="title-button" type="button" disabled>全 AI 对战 <small>等待参赛策略</small></button>
+<button class="title-button title-primary" type="button" id="practice">玩家练习 <span aria-hidden="true">→</span></button>
+</div>
+</div>
+</main>
+<dialog id="seat-picker" class="seat-picker" aria-labelledby="seat-title">
+<form id="seat-form">
+<h2 id="seat-title">选择坦克</h2>
+<div class="seat-options" id="seat-options" role="group" aria-label="参战坦克"></div>
+<p class="menu-error" id="seat-error" role="status" hidden></p>
+<div class="actions"><button class="button" id="cancel-seat" type="button">取消</button><button class="button primary" id="confirm-seat" disabled>确认参战</button></div>
+</form>
+</dialog>
+<script type="application/json" id="initial">__INITIAL_STATE__</script>
+<script type="module" src="/menu.js"></script>
+</body></html>

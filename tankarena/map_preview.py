@@ -1,0 +1,113 @@
+from dataclasses import asdict
+from pathlib import Path
+from json import dumps
+
+from .maps import derive_seed, next_map
+from .rules import COLORS, TankRules
+
+TANK_SCRIPT = Path(__file__).with_name("tank_render.js")
+
+PAGE = """<!doctype html>
+<html lang="zh-CN">
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width, initial-scale=1">
+<link rel="icon" href="data:,">
+<title>TankArena 地图预览</title>
+<style>
+* { box-sizing: border-box }
+body { margin: 0; background: #f8f7f4; color: #30303c;
+       font: 14px system-ui, "Microsoft YaHei", sans-serif }
+main { max-width: 1500px; margin: auto; padding: 14px }
+header { display: flex; justify-content: space-between; align-items: baseline;
+         flex-wrap: wrap; gap: 6px 12px; margin: 0 0 9px }
+h1, p { margin: 0 }
+h1 { font-size: 17px }
+p { color: #52525b }
+button { font: inherit; padding: 4px 9px; background: #fff; color: #30303c;
+         border: 1px solid #b7b6ae; border-radius: 4px }
+button:not(:disabled) { cursor: pointer }
+button:disabled { opacity: .45 }
+canvas { display: block; width: 100%; height: min(88vh, 920px) }
+</style>
+</head>
+<body>
+<main>
+<header><h1>TankArena 地图预览</h1><p id="details"></p><button id="next">下一张地图</button></header>
+<canvas aria-label="浅灰迷宫和坦克出生位"></canvas>
+</main>
+<script id="map" type="application/json">__MAP__</script>
+<script>
+"use strict";
+__TANK_SCRIPT__
+const maps = JSON.parse(document.getElementById("map").textContent);
+let index = 0;
+const canvas = document.querySelector("canvas");
+const ctx = canvas.getContext("2d");
+const next = document.getElementById("next");
+next.onclick = () => {
+  if (index + 1 < maps.length) {
+    index += 1;
+    draw();
+  }
+};
+
+function draw() {
+  const map = maps[index];
+  document.getElementById("details").textContent =
+    map.spawns.length + " 辆 · " + map.width + "×" + map.height +
+    " · 第 " + (index + 1) + "/" + maps.length + " 张 · 种子 " + map.seed;
+  next.disabled = index + 1 >= maps.length;
+  const width = canvas.clientWidth;
+  const height = canvas.clientHeight;
+  const ratio = window.devicePixelRatio || 1;
+  canvas.width = Math.round(width * ratio);
+  canvas.height = Math.round(height * ratio);
+  const scale = Math.min((width - 12) / map.width, (height - 12) / map.height);
+  ctx.setTransform(ratio, 0, 0, ratio, 0, 0);
+  ctx.translate((width - map.width * scale) / 2, (height - map.height * scale) / 2);
+  ctx.scale(scale, scale);
+  ctx.fillStyle = "#e7e6e2";
+  ctx.fillRect(0, 0, map.width, map.height);
+  ctx.strokeStyle = "#323240";
+  ctx.lineWidth = map.wall_width;
+  ctx.lineCap = "square";
+  ctx.beginPath();
+  for (const [x1, y1, x2, y2] of map.walls) {
+    ctx.moveTo(x1, y1);
+    ctx.lineTo(x2, y2);
+  }
+  ctx.stroke();
+  for (const [index, [x, y, angle]] of map.spawns.entries()) {
+    drawTank(ctx, x, y, angle, map.colors[index], map.tank);
+    ctx.fillStyle = "#30313e";
+    ctx.font = "bold 13px system-ui, sans-serif";
+    ctx.textAlign = "center";
+    ctx.fillText(String(index + 1), x, y - map.tank.radius - 8);
+  }
+}
+
+new ResizeObserver(draw).observe(canvas);
+draw();
+</script>
+</body>
+</html>
+"""
+
+
+def export_map(path, arena, seed):
+    players = len(arena.spawns)
+    seen = {arena.walls}
+    variants = [(seed, arena)]
+    variants.extend(next_map(derive_seed(seed, f"preview:{i}"), players, seen)
+                    for i in range(1, players))
+    payload = [preview_data(map_seed, maze) for map_seed, maze in variants]
+    path = Path(path)
+    path.parent.mkdir(parents=True, exist_ok=True)
+    page = PAGE.replace("__MAP__", dumps(payload, separators=(",", ":")))
+    path.write_text(page.replace("__TANK_SCRIPT__", TANK_SCRIPT.read_text(encoding="utf-8")), encoding="utf-8")
+
+
+def preview_data(map_seed, arena):
+    return {**arena.public(), "spawns": arena.spawns, "seed": str(map_seed), "colors": COLORS,
+            "tank": asdict(TankRules())}
